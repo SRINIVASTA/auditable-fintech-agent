@@ -1,8 +1,10 @@
+import re
 from typing import Literal, List, Optional
 from pydantic import BaseModel, Field, field_validator
 
+
 class FinancialStatementSchema(BaseModel):
-    document_id: str = Field(..., min_length=5)
+    document_id: str = Field(..., min_length=3)
     entity_name: str
     reporting_period: str
     currency: str = "USD"
@@ -19,6 +21,33 @@ class FinancialStatementSchema(BaseModel):
         if isinstance(v, str):
             raise ValueError(f"Expected numeric float for total_assets, received raw string: '{v}'")
         return v
+
+
+class BillLineItem(BaseModel):
+    description: str
+    amount: float
+
+
+class ScannedBillSchema(BaseModel):
+    vendor_name: str
+    bill_number: str = "UNKNOWN"
+    bill_date: str = "UNKNOWN"
+    currency: str = "INR"
+    line_items: List[BillLineItem] = Field(default_factory=list)
+    subtotal: float = Field(..., ge=0)
+    tax_amount: float = Field(default=0.0, ge=0)
+    discount_amount: float = Field(default=0.0, ge=0)
+    grand_total: float = Field(..., gt=0)
+    extraction_confidence: float = Field(..., ge=0.0, le=1.0)
+
+    @field_validator("subtotal", "tax_amount", "discount_amount", "grand_total", mode="before")
+    @classmethod
+    def clean_currency_strings(cls, v):
+        if isinstance(v, str):
+            cleaned = re.sub(r"[^\d.-]", "", v)
+            return float(cleaned) if cleaned else 0.0
+        return v
+
 
 class AuditDecision(BaseModel):
     document_id: str
