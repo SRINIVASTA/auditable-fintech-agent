@@ -3,6 +3,7 @@ import io
 import json
 import os
 import re
+import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -26,19 +27,35 @@ st.caption("Drop ANY file format (Images, PDF, TIF, Excel, CSV, Word, Text, or Z
 # =====================================================================
 # 1. UNIVERSAL SCHEMA (NORMALIZES ANY FINANCIAL DOCUMENT)
 # =====================================================================
+class LineItem(BaseModel):
+    description: str
+    amount: float
+
+    @field_validator("amount", mode="before")
+    @classmethod
+    def clean_amt(cls, v):
+        if v is None or v == "":
+            return 0.0
+        if isinstance(v, str):
+            cleaned = re.sub(r"[^\d.-]", "", v)
+            return float(cleaned) if cleaned else 0.0
+        return v
+
+
 class UniversalDocumentSchema(BaseModel):
     vendor_or_entity: str = Field(default="Unknown Entity")
     document_id: Optional[str] = Field(default="N/A")
     document_date: Optional[str] = Field(default="N/A")
     document_type: Optional[str] = Field(default="Invoice / Receipt")
     currency: Optional[str] = Field(default="INR")
-    line_items_sum: Optional[float] = Field(default=0.0, ge=0)
+    line_items: List[LineItem] = Field(default_factory=list)
+    printed_subtotal: Optional[float] = Field(default=0.0, ge=0)
     tax_amount: Optional[float] = Field(default=0.0, ge=0)
     discount_amount: Optional[float] = Field(default=0.0, ge=0)
     reported_total: float = Field(..., gt=0)
     extraction_confidence: float = Field(default=0.90, ge=0.0, le=1.0)
 
-    @field_validator("line_items_sum", "tax_amount", "discount_amount", "reported_total", mode="before")
+    @field_validator("printed_subtotal", "tax_amount", "discount_amount", "reported_total", mode="before")
     @classmethod
     def sanitize_numbers(cls, v):
         if v is None or v == "":
@@ -53,10 +70,13 @@ class UniversalDocumentSchema(BaseModel):
 # 2. DETERMINISTIC MATH & POLICY VERIFIER
 # =====================================================================
 def verify_universal_math(doc: UniversalDocumentSchema, policy_limit: float) -> dict:
-    base = doc.line_items_sum if doc.line_items_sum > 0 else doc.reported_total
+    computed_items_sum = round(sum(i.amount for i in doc.line_items), 2) if doc.line_items else doc.printed_subtotal
+    base = computed_items_sum if computed_items_sum > 0 else doc.reported_total
+
     hypotheses = {
         "TAX_EXCLUSIVE (Items + Tax - Discount)": round(base + doc.tax_amount - doc.discount_amount, 2),
         "TAX_INCLUSIVE (Items == Total)": round(base, 2),
+        "TAX_EXCLUSIVE_SUBTOTAL (Subtotal + Tax - Discount)": round(doc.printed_subtotal + doc.tax_amount - doc.discount_amount, 2),
         "NET_DISCOUNT (Items - Discount)": round(base - doc.discount_amount, 2),
     }
 
@@ -65,6 +85,8 @@ def verify_universal_math(doc: UniversalDocumentSchema, policy_limit: float) -> 
     variance = 0.0
 
     for name, val in hypotheses.items():
+        if val <= 0:
+            continue
         diff = round(doc.reported_total - val, 2)
         if abs(diff) <= 1.00:
             matched_structure = name
@@ -87,14 +109,13 @@ def verify_universal_math(doc: UniversalDocumentSchema, policy_limit: float) -> 
         reasons.append(f"Low Scan Clarity ({doc.extraction_confidence:.2f} < 0.85)")
 
     return {
+        "items_sum": base,
         "expected_total": expected_total,
         "variance": variance,
         "tax_structure": matched_structure,
         "verdict": "HITL_ESCALATION" if reasons else "APPROVED",
         "reason": " | ".join(reasons) if reasons else "Verified OK"
     }
-
-
 # =====================================================================
 # 3. UNIVERSAL FILE NORMALIZER (HANDLES ANY FORMAT AUTOMATICALLY)
 # =====================================================================
@@ -210,16 +231,27 @@ if tasks:
                 "reported_total (float: final payable/total amount), "
                 "extraction_confidence (float 0.0 to 1.0)."
             )
+
             def _process_one(task):
                 fname, mode, payload, mime = task
                 try:
                     client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
                     contents = [types.Part.from_bytes(data=payload, mime_type=mime), prompt] if mode == "binary" else [f"{prompt}\n\nDocument Content:\n{payload}"]
-                    resp = client.models.generate_content(
-                        model="gemini-2.5-flash",
-                        contents=contents,
-                        config={"response_mime_type": "application/json"}
-                    )
+                    resp = None
+                    for attempt in range(3):
+                        try:
+                            resp = client.models.generate_content(
+                                model="gemini-2.5-flash",
+                                contents=contents,
+                                config={"response_mime_type": "application/json"}
+                            )
+                            break
+                        except Exception as api_err:
+                            if "429" in str(api_err) and attempt < 2:
+                                time.sleep(2 * (attempt + 1))
+                            else:
+                                raise
+
                     doc = UniversalDocumentSchema(**json.loads(resp.text))
                     audit = verify_universal_math(doc, policy_limit)
                     return {
@@ -229,7 +261,7 @@ if tasks:
                         "document_id": doc.document_id,
                         "document_date": doc.document_date,
                         "currency": doc.currency,
-                        "items_sum": doc.line_items_sum,
+                        "items_sum": audit["items_sum"],
                         "tax": doc.tax_amount,
                         "discount": doc.discount_amount,
                         "reported_total": doc.reported_total,
