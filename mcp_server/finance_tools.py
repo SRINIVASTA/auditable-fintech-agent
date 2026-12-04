@@ -1,6 +1,16 @@
-from mcp.server.fastmcp import FastMCP
+try:
+    from mcp.server.fastmcp import FastMCP
+    mcp = FastMCP("DeterministicFinanceEngine")
+except ModuleNotFoundError:
+    class _FallbackMCP:
+        def tool(self):
+            return lambda fn: fn
 
-mcp = FastMCP("DeterministicFinanceEngine")
+        def run(self):
+            pass
+
+    mcp = _FallbackMCP()
+
 
 @mcp.tool()
 def verify_balance_sheet_equation(
@@ -23,6 +33,7 @@ def verify_balance_sheet_equation(
         "status": "PASS" if is_balanced else "FAIL_CRITICAL_MISMATCH"
     }
 
+
 @mcp.tool()
 def calculate_liquidity_ratio(
     current_assets: float,
@@ -44,6 +55,7 @@ def calculate_liquidity_ratio(
         "min_threshold": min_threshold,
         "status": "PASS" if passed else "WARN_LOW_LIQUIDITY"
     }
+
 
 if __name__ == "__main__":
     mcp.run()
