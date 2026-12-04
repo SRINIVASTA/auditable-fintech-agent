@@ -1,442 +1,293 @@
+import csv
 import io
 import json
 import os
+import re
+import zipfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import List, Optional
+
 import streamlit as st
 from PIL import Image
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
-
-from agents.parser_agent import run_parser_with_guardrails
-from agents.policy_agent import run_policy_evaluation
-from agents.schemas import ScannedBillSchema
-from agents.audit_logger import write_audit_record
-from mcp_server.finance_tools import verify_bill_math
+from pydantic import BaseModel, Field, field_validator
 
 load_dotenv()
 
-st.set_page_config(page_title="Auditable FinTech Agent", page_icon="🛡️", layout="wide")
+st.set_page_config(page_title="Universal FinTech Audit Agent", page_icon="🛡️", layout="wide")
 
-st.title("🛡️ Auditable FinTech Agent — DevFest Vizag 2026")
-st.caption("Multimodal Bill Scanning + Bounded Self-Correction + MCP Deterministic Math + HITL Circuit Breakers")
-
-with open("data/sample_invoice.json", "r", encoding="utf-8") as f:
-    samples = json.load(f)
-
-# 5 Clear Sidebar Options
-input_mode = st.sidebar.radio(
-    "Choose Input Source",
-    options=[
-        "1. Preset Demo Scenarios (JSON)",
-        "2. Live Interactive Form (Enter Numbers)",
-        "3. Live Unstructured Text (Gemini Extraction)",
-        "4. Live Camera Scan (Take Bill Photo)",
-        "5. Upload Scanned File (PNG, JPG, TIF, PDF)"
-    ]
-)
-
-max_auto_approve_limit = st.sidebar.number_input(
-    "Bill Auto-Approval Policy Limit (₹ / $)", value=10000.0, step=1000.0
-)
-
-
-def process_and_audit_bill(bill_bytes: bytes, mime_type: str):
-    """Shared pipeline for Option 4 (Camera) and Option 5 (Uploaded Scanned File)."""
-    if not os.getenv("GEMINI_API_KEY"):
-        st.error("GEMINI_API_KEY is missing in Streamlit Secrets.")
-        return
-
-    traces = []
-    with st.spinner("Gemini Multimodal Vision extracting line items & totals..."):
-        client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
-        prompt = (
-            "You are a financial OCR parser. Extract all fields from this bill/receipt into JSON with keys: "
-            "vendor_name (string), bill_number (string), bill_date (string), currency (string), "
-            "line_items (list of objects with 'description' and 'amount' as float), "
-            "subtotal (float), tax_amount (float), discount_amount (float), "
-            "grand_total (float), extraction_confidence (float 0.0 to 1.0 based on scan clarity). "
-            "Extract tax_amount and discount_amount exactly as printed if shown."
-        )
-        response = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=[
-                types.Part.from_bytes(data=bill_bytes, mime_type=mime_type),
-                prompt
-            ],
-            config={"response_mime_type": "application/json"}
-        )
-        raw_extracted = json.loads(response.text)
-        traces.append("[Gemini Vision Agent] Extracted structured JSON from scanned bill.")
-
-    col1, col2 = st.columns([1, 1.3])
-    with col1:
-        st.markdown("#### 📄 Extracted Bill JSON")
-        st.json(raw_extracted)
-
-    with col2:
-        st.markdown("#### 🔍 Deterministic Audit & Circuit Breaker Trace")
-        try:
-            bill = ScannedBillSchema(**raw_extracted)
-            traces.append("[Pydantic Guardrail] Schema & currency symbol normalization PASSED.")
-
-            # Deterministic MCP Math Verification
-            items_sum = round(sum(item.amount for item in bill.line_items), 2) if bill.line_items else bill.subtotal
-            math_check = verify_bill_math(
-                line_items_sum=items_sum,
-                tax_amount=bill.tax_amount,
-                discount_amount=bill.discount_amount,
-                reported_grand_total=bill.grand_total
-            )
-            traces.append(
-                f"[MCP Tool: verify_bill_math] -> {math_check['status']} (Variance: {math_check['variance']})"
-            )
-
-            # Policy & Confidence Circuit Breakers
-            reasons = []
-            if not math_check["is_balanced"]:
-                reasons.append(
-                    f"BILL-RULE-01 Math Mismatch: Items ({items_sum}) + Tax ({bill.tax_amount}) - Discount ({bill.discount_amount}) "
-                    f"= {math_check['expected_grand_total']}, but bill states {bill.grand_total} (Variance: {math_check['variance']})."
-                )
-            if bill.grand_total > max_auto_approve_limit:
-                reasons.append(
-                    f"BILL-RULE-02 Policy Limit Exceeded: Grand total {bill.grand_total} exceeds auto-approval cap of {max_auto_approve_limit}."
-                )
-            if bill.extraction_confidence < 0.85:
-                reasons.append(
-                    f"BILL-RULE-03 Low Scan Clarity: OCR confidence {bill.extraction_confidence:.2f} < 0.85."
-                )
-
-            if reasons:
-                traces.append("[Circuit Breaker] TRIPPED -> Halting auto-approval. Routing to Human-in-the-Loop (HITL).")
-                verdict = "HITL_ESCALATION"
-                reason_text = " | ".join(reasons)
-            else:
-                traces.append("[Circuit Breaker] CLEAR -> Bill math, policy limit, and scan clarity verified.")
-                verdict = "APPROVED"
-                reason_text = None
-
-            for step in traces:
-                if "TRIPPED" in step or "FAIL" in step:
-                    st.warning(step)
-                else:
-                    st.success(step)
-
-            st.divider()
-            if verdict == "APPROVED":
-                st.success(f"### ✅ FINAL VERDICT: {verdict}")
-            else:
-                st.error(f"### 🛑 FINAL VERDICT: {verdict}")
-                st.write(f"**Escalation Reason:** {reason_text}")
-
-            audit_payload = {
-                "vendor": bill.vendor_name,
-                "bill_number": bill.bill_number,
-                "verdict": verdict,
-                "escalation_reason": reason_text,
-                "deterministic_checks": math_check,
-                "execution_trace": traces
-            }
-            with st.expander("📜 View Immutable Audit Log Record (JSON)"):
-                st.json(audit_payload)
-
-        except Exception as e:
-            st.error(f"Schema Guardrail Rejected Bill: {e}")
+st.title("🛡️ Universal FinTech Audit Agent — DevFest Vizag 2026")
+st.caption("Drop ANY file format (Images, PDF, TIF, Excel, CSV, Word, Text, or ZIP) → Auto-Verify → Export Single CSV")
 
 
 # =====================================================================
-# OPTION 4: LIVE CAMERA SCAN
+# 1. UNIVERSAL SCHEMA (NORMALIZES ANY FINANCIAL DOCUMENT)
 # =====================================================================
-if input_mode == "4. Live Camera Scan (Take Bill Photo)":
-    st.subheader("📸 Option 4: Live Camera Bill Scanner")
-    camera_photo = st.camera_input("Hold a receipt or bill in front of your camera and click Take Photo")
-    if camera_photo and st.button("🚀 Scan & Audit Captured Photo", type="primary"):
-        process_and_audit_bill(camera_photo.getvalue(), camera_photo.type)
+class UniversalDocumentSchema(BaseModel):
+    vendor_or_entity: str = Field(default="Unknown Entity")
+    document_id: Optional[str] = Field(default="N/A")
+    document_date: Optional[str] = Field(default="N/A")
+    document_type: Optional[str] = Field(default="Invoice / Receipt")
+    currency: Optional[str] = Field(default="INR")
+    line_items_sum: Optional[float] = Field(default=0.0, ge=0)
+    tax_amount: Optional[float] = Field(default=0.0, ge=0)
+    discount_amount: Optional[float] = Field(default=0.0, ge=0)
+    reported_total: float = Field(..., gt=0)
+    extraction_confidence: float = Field(default=0.90, ge=0.0, le=1.0)
+
+    @field_validator("line_items_sum", "tax_amount", "discount_amount", "reported_total", mode="before")
+    @classmethod
+    def sanitize_numbers(cls, v):
+        if v is None or v == "":
+            return 0.0
+        if isinstance(v, str):
+            cleaned = re.sub(r"[^\d.-]", "", v)
+            return float(cleaned) if cleaned else 0.0
+        return v
+
 
 # =====================================================================
-# OPTION 5: BATCH & SINGLE SCANNED FILE AUDIT (PNG, JPG, TIF, PDF, ZIP)
+# 2. DETERMINISTIC MATH & POLICY VERIFIER
 # =====================================================================
-elif input_mode == "5. Upload Scanned File (PNG, JPG, TIF, PDF)":
-    import zipfile
-    from pathlib import Path
-    from concurrent.futures import ThreadPoolExecutor, as_completed
+def verify_universal_math(doc: UniversalDocumentSchema, policy_limit: float) -> dict:
+    base = doc.line_items_sum if doc.line_items_sum > 0 else doc.reported_total
+    hypotheses = {
+        "TAX_EXCLUSIVE (Items + Tax - Discount)": round(base + doc.tax_amount - doc.discount_amount, 2),
+        "TAX_INCLUSIVE (Items == Total)": round(base, 2),
+        "NET_DISCOUNT (Items - Discount)": round(base - doc.discount_amount, 2),
+    }
 
-    st.subheader("📚 Option 5: Batch & Single Bill Auditing (PNG, JPG, TIF, PDF, ZIP)")
+    matched_structure = None
+    expected_total = doc.reported_total
+    variance = 0.0
 
-    batch_source = st.radio(
-        "Batch Source",
-        ["⚡ Built-in Repo Batch (devfest_10_sample_bills.zip)", "📤 Upload Custom Files / .ZIP Archive"],
-        horizontal=True
-    )
+    for name, val in hypotheses.items():
+        diff = round(doc.reported_total - val, 2)
+        if abs(diff) <= 1.00:
+            matched_structure = name
+            expected_total = val
+            variance = diff
+            break
 
-    max_workers = st.slider("Parallel Workers", min_value=1, max_value=10, value=5, help="Higher = faster batch speed")
-    queued_items = []  # List of (filename, raw_bytes, mime_type)
-    valid_exts = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp", ".pdf")
+    reasons = []
+    if not matched_structure:
+        closest = min(hypotheses, key=lambda k: abs(doc.reported_total - hypotheses[k]))
+        expected_total = hypotheses[closest]
+        variance = round(doc.reported_total - expected_total, 2)
+        matched_structure = "UNRECONCILED_MATH"
+        reasons.append(f"Math Mismatch: Expected {expected_total}, got {doc.reported_total} (Variance: {variance})")
 
-    def _normalize_bytes(raw_b: bytes, fname: str):
+    if doc.reported_total > policy_limit:
+        reasons.append(f"Exceeds Policy Limit ({doc.reported_total} > {policy_limit})")
+
+    if doc.extraction_confidence < 0.85:
+        reasons.append(f"Low Scan Clarity ({doc.extraction_confidence:.2f} < 0.85)")
+
+    return {
+        "expected_total": expected_total,
+        "variance": variance,
+        "tax_structure": matched_structure,
+        "verdict": "HITL_ESCALATION" if reasons else "APPROVED",
+        "reason": " | ".join(reasons) if reasons else "Verified OK"
+    }
+
+
+# =====================================================================
+# 3. UNIVERSAL FILE NORMALIZER (HANDLES ANY FORMAT AUTOMATICALLY)
+# =====================================================================
+def extract_text_from_office_or_text(raw_bytes: bytes, filename: str) -> str:
+    low = filename.lower()
+    if low.endswith(".xlsx"):
+        import openpyxl
+        wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=True)
+        lines = []
+        for sheet in wb.sheetnames:
+            ws = wb[sheet]
+            for row in ws.iter_rows(values_only=True):
+                if any(row):
+                    lines.append(" | ".join(str(c) if c is not None else "" for c in row))
+        return "\n".join(lines)
+    elif low.endswith(".docx"):
+        import docx
+        doc = docx.Document(io.BytesIO(raw_bytes))
+        return "\n".join(p.text for p in doc.paragraphs if p.text.strip())
+    else:
+        return raw_bytes.decode("utf-8", errors="ignore")
+
+
+def unpack_any_inputs(uploaded_files) -> List[tuple]:
+    """Unpacks any mix of images, PDFs, TIFs, Excel, CSV, Word, Text, or ZIPs into uniform tasks."""
+    tasks = []
+    image_exts = (".png", ".jpg", ".jpeg", ".webp")
+    tiff_exts = (".tif", ".tiff")
+    text_exts = (".csv", ".txt", ".json", ".md", ".xlsx", ".docx")
+
+    def _route_single(raw_b: bytes, fname: str):
         low = fname.lower()
-        if low.endswith((".tif", ".tiff")):
+        short = Path(fname).name
+        if low.endswith(tiff_exts):
             pil_img = Image.open(io.BytesIO(raw_b))
             buf = io.BytesIO()
             pil_img.convert("RGB").save(buf, format="PNG")
-            return buf.getvalue(), "image/png"
-        elif low.endswith(".pdf"):
-            return raw_b, "application/pdf"
-        else:
+            tasks.append((short, "binary", buf.getvalue(), "image/png"))
+        elif low.endswith(image_exts):
             ext = low.split(".")[-1]
             mime = "image/jpeg" if ext in ("jpg", "jpeg") else f"image/{ext}"
-            return raw_b, mime
+            tasks.append((short, "binary", raw_b, mime))
+        elif low.endswith(".pdf"):
+            tasks.append((short, "binary", raw_b, "application/pdf"))
+        elif low.endswith(text_exts):
+            text_content = extract_text_from_office_or_text(raw_b, short)
+            tasks.append((short, "text", text_content, "text/plain"))
 
-    def _extract_zip_bytes(zip_bytes: bytes):
-        items = []
-        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
-            for inner_name in sorted(zf.namelist()):
-                if inner_name.startswith("__MACOSX") or inner_name.endswith("/"):
-                    continue
-                if inner_name.lower().endswith(valid_exts):
-                    short_name = Path(inner_name).name
-                    clean_b, mime_t = _normalize_bytes(zf.read(inner_name), short_name)
-                    items.append((short_name, clean_b, mime_t))
-        return items
-
-    if batch_source == "⚡ Built-in Repo Batch (devfest_10_sample_bills.zip)":
-        repo_zip_candidates = [Path("data/devfest_10_sample_bills.zip"), Path("devfest_10_sample_bills.zip")]
-        found_zip = next((p for p in repo_zip_candidates if p.exists()), None)
-        if found_zip:
-            queued_items = _extract_zip_bytes(found_zip.read_bytes())
-            st.success(f"📂 Loaded `{found_zip}` directly from GitHub repo (**{len(queued_items)} bills** ready).")
+    for up in uploaded_files:
+        if up.name.lower().endswith(".zip"):
+            with zipfile.ZipFile(io.BytesIO(up.getvalue())) as zf:
+                for inner in sorted(zf.namelist()):
+                    if not inner.startswith("__MACOSX") and not inner.endswith("/"):
+                        _route_single(zf.read(inner), inner)
         else:
-            st.warning("Upload `devfest_10_sample_bills.zip` into your GitHub `data/` folder first, or switch to Custom Upload.")
+            _route_single(up.getvalue(), up.name)
+
+    return tasks
+
+
+# =====================================================================
+# 4. UNIVERSAL PARALLEL PROCESSOR -> UNIFIED CSV OUTPUT
+# =====================================================================
+policy_limit = st.sidebar.number_input("Auto-Approval Policy Limit (₹ / $)", value=10000.0, step=1000.0)
+workers = st.sidebar.slider("Parallel Workers", 1, 10, 5)
+
+source_choice = st.radio(
+    "Input Source",
+    ["📤 Upload Any Files or .ZIP (Images, PDF, TIF, Excel, CSV, Word, Text)", "⚡ Run Built-in Repo Batch (devfest_10_sample_bills.zip)"],
+    horizontal=True
+)
+
+tasks = []
+if source_choice.startswith("⚡"):
+    repo_zip = next((p for p in [Path("data/devfest_10_sample_bills.zip"), Path("devfest_10_sample_bills.zip")] if p.exists()), None)
+    if repo_zip:
+        class _FakeUpload:
+            def __init__(self, p: Path):
+                self.name = p.name
+                self._data = p.read_bytes()
+            def getvalue(self):
+                return self._data
+        tasks = unpack_any_inputs([_FakeUpload(repo_zip)])
+        st.success(f"📂 Loaded `{repo_zip}` (**{len(tasks)} files** ready).")
     else:
-        uploaded_files = st.file_uploader(
-            "Select 1 or more scanned bills (PNG, JPG, JPEG, TIF, TIFF, WebP, PDF) or a .ZIP archive",
-            type=["png", "jpg", "jpeg", "tif", "tiff", "webp", "pdf", "zip"],
-            accept_multiple_files=True
-        )
-        if uploaded_files:
-            for up_file in uploaded_files:
-                fname_lower = up_file.name.lower()
-                if fname_lower.endswith(".zip"):
-                    queued_items.extend(_extract_zip_bytes(up_file.getvalue()))
-                elif fname_lower.endswith(valid_exts):
-                    clean_b, mime_t = _normalize_bytes(up_file.getvalue(), up_file.name)
-                    queued_items.append((up_file.name, clean_b, mime_t))
-
-    if queued_items:
-        if st.button(f"🚀 Process Batch of {len(queued_items)} Bill(s) Now", type="primary"):
-            if not os.getenv("GEMINI_API_KEY"):
-                st.error("GEMINI_API_KEY is missing in Streamlit Secrets.")
-            else:
-                progress_bar = st.progress(0)
-                status_box = st.empty()
-                batch_results = []
-
-                def _worker(item):
-                    fname, b_data, m_type = item
-                    try:
-                        client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
-                        prompt = (
-                            "You are a financial OCR parser. Extract all fields from this bill/receipt into JSON with keys: "
-                            "vendor_name (string), bill_number (string), bill_date (string), currency (string), "
-                            "line_items (list of objects with 'description' and 'amount' as float), "
-                            "subtotal (float), tax_amount (float), discount_amount (float), "
-                            "grand_total (float), extraction_confidence (float 0.0 to 1.0 based on scan clarity). "
-                            "Extract tax_amount and discount_amount exactly as printed if shown."
-                        )
-                        resp = client.models.generate_content(
-                            model="gemini-2.5-flash",
-                            contents=[types.Part.from_bytes(data=b_data, mime_type=m_type), prompt],
-                            config={"response_mime_type": "application/json"}
-                        )
-                        raw_ext = json.loads(resp.text)
-                        bill = ScannedBillSchema(**raw_ext)
-                        items_sum = round(sum(i.amount for i in bill.line_items), 2) if bill.line_items else bill.subtotal
-                        math_chk = verify_bill_math(
-                            line_items_sum=items_sum,
-                            tax_amount=bill.tax_amount,
-                            discount_amount=bill.discount_amount,
-                            reported_grand_total=bill.grand_total
-                        )
-                        reasons = []
-                        if not math_chk["is_balanced"]:
-                            reasons.append(
-                                f"BILL-RULE-01 Math Mismatch: Expected {math_chk['expected_grand_total']} "
-                                f"({math_chk['detected_tax_structure']}), got {bill.grand_total} (Variance: {math_chk['variance']})."
-                            )
-                        if bill.grand_total > max_auto_approve_limit:
-                            reasons.append(f"BILL-RULE-02 Policy Limit Exceeded: {bill.grand_total} > {max_auto_approve_limit}.")
-                        if bill.extraction_confidence < 0.85:
-                            reasons.append(f"BILL-RULE-03 Low Scan Clarity: OCR confidence {bill.extraction_confidence:.2f} < 0.85.")
-
-                        verdict = "HITL_ESCALATION" if reasons else "APPROVED"
-                        reason_str = " | ".join(reasons) if reasons else None
-                        return (fname, {
-                            "vendor": bill.vendor_name,
-                            "bill_number": bill.bill_number,
-                            "currency": bill.currency,
-                            "reported_total": bill.grand_total,
-                            "expected_total": math_chk["expected_grand_total"],
-                            "variance": math_chk["variance"],
-                            "structure": math_chk["detected_tax_structure"],
-                            "verdict": verdict,
-                            "escalation_reason": reason_str,
-                            "raw_extracted": raw_ext
-                        }, None)
-                    except Exception as exc:
-                        return (fname, None, str(exc))
-
-                completed = 0
-                with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                    futures = [executor.submit(_worker, item) for item in queued_items]
-                    for future in as_completed(futures):
-                        batch_results.append(future.result())
-                        completed += 1
-                        progress_bar.progress(completed / len(queued_items))
-                        status_box.markdown(f"⚡ Audited **{completed} / {len(queued_items)}** bills...")
-
-                status_box.success(f"✅ Batch complete! Processed **{len(queued_items)}** bills in parallel.")
-
-                approved_cnt = sum(1 for _, r, e in batch_results if r and r["verdict"] == "APPROVED")
-                hitl_cnt = sum(1 for _, r, e in batch_results if r and r["verdict"] == "HITL_ESCALATION")
-                err_cnt = sum(1 for _, r, e in batch_results if e is not None)
-                total_spend = sum(r["reported_total"] for _, r, e in batch_results if r)
-
-                m1, m2, m3, m4, m5 = st.columns(5)
-                m1.metric("Batch Size", len(queued_items))
-                m2.metric("Total Billed", f"{total_spend:,.2f}")
-                m3.metric("Auto-Approved ✅", approved_cnt)
-                m4.metric("HITL Escalated 🛑", hitl_cnt)
-                m5.metric("Schema Errors ⚠️", err_cnt)
-
-                summary_rows = [
-                    {
-                        "file": f,
-                        "vendor": r["vendor"] if r else "ERROR",
-                        "bill_no": r["bill_number"] if r else "-",
-                        "total": r["reported_total"] if r else 0.0,
-                        "expected": r["expected_total"] if r else 0.0,
-                        "variance": r["variance"] if r else 0.0,
-                        "tax_structure": r["structure"] if r else "-",
-                        "verdict": r["verdict"] if r else "SCHEMA_ERROR",
-                        "reason": r["escalation_reason"] if r else e
-                    }
-                    for f, r, e in sorted(batch_results, key=lambda x: x[0])
-                ]
-                st.dataframe(summary_rows, use_container_width=True)
-
-                st.download_button(
-                    label="⬇️ Download Full Batch Audit Report (JSON)",
-                    data=json.dumps(summary_rows, indent=2),
-                    file_name="devfest_batch_audit_report.json",
-                    mime="application/json"
-                )
-
-# =====================================================================
-# OPTIONS 1, 2, 3: FINANCIAL STATEMENT MODES
-# =====================================================================
+        st.warning("`devfest_10_sample_bills.zip` not found in repo.")
 else:
-    raw_doc = None
-    if input_mode == "1. Preset Demo Scenarios (JSON)":
-        scenario = st.sidebar.selectbox(
-            "Select Scenario",
-            options=[
-                ("clean_pass", "1. Clean Pass (Balanced Statement)"),
-                ("self_correcting_schema", "2. Self-Correcting Schema Error (OCR String)"),
-                ("circuit_breaker_mismatch", "3. Circuit Breaker (Assets != Liabilities + Equity)")
-            ],
-            format_func=lambda x: x[1]
-        )
-        raw_doc = samples[scenario[0]]
+    uploads = st.file_uploader(
+        "Drop ANY mix of files or .ZIP folders here (no format restrictions)",
+        accept_multiple_files=True
+    )
+    if uploads:
+        tasks = unpack_any_inputs(uploads)
 
-    elif input_mode == "2. Live Interactive Form (Enter Numbers)":
-        st.sidebar.markdown("### Enter Live Financial Figures")
-        entity = st.sidebar.text_input("Company Name", value="Vizag Tech Exports Pvt Ltd")
-        assets_input = st.sidebar.text_input("Total Assets (try typing '$300,000')", value="300000")
-        liabilities = st.sidebar.number_input("Total Liabilities ($)", value=180000.0, step=5000.0)
-        equity = st.sidebar.number_input("Shareholders' Equity ($)", value=120000.0, step=5000.0)
-        curr_assets = st.sidebar.number_input("Current Assets ($)", value=100000.0, step=5000.0)
-        curr_liab = st.sidebar.number_input("Current Liabilities ($)", value=70000.0, step=5000.0)
-        confidence = st.sidebar.slider("OCR Extraction Confidence", 0.50, 1.00, 0.95)
-
-        try:
-            parsed_assets = float(assets_input)
-        except ValueError:
-            parsed_assets = assets_input
-
-        raw_doc = {
-            "document_id": "LIVE-2026-9001",
-            "entity_name": entity,
-            "reporting_period": "Q4 2026",
-            "currency": "USD",
-            "total_assets": parsed_assets,
-            "total_liabilities": liabilities,
-            "shareholders_equity": equity,
-            "current_assets": curr_assets,
-            "current_liabilities": curr_liab,
-            "extraction_confidence": confidence
-        }
-
-    elif input_mode == "3. Live Unstructured Text (Gemini Extraction)":
-        sample_raw_text = (
-            "Q4 2026 Financial Summary for Coromandel Logistics: "
-            "Total Assets stand at $450,000. Total Liabilities are $280,000 "
-            "and Shareholders Equity is $170,000. Current Assets are $140,000 "
-            "against Current Liabilities of $100,000."
-        )
-        raw_text = st.sidebar.text_area("Paste Raw Financial Note / Email / OCR Text", value=sample_raw_text, height=180)
-        if os.getenv("GEMINI_API_KEY"):
-            client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
-            prompt = (
-                "Extract financial numbers into a pure JSON object with keys: "
-                "document_id, entity_name, reporting_period, currency, total_assets, "
-                "total_liabilities, shareholders_equity, current_assets, current_liabilities, extraction_confidence. "
-                f"Text: {raw_text}"
-            )
-            try:
-                resp = client.models.generate_content(
-                    model="gemini-2.5-flash",
-                    contents=prompt,
-                    config={"response_mime_type": "application/json"}
-                )
-                raw_doc = json.loads(resp.text)
-            except Exception as e:
-                st.error(f"Gemini extraction error: {e}")
-
-    col1, col2 = st.columns([1, 1.3])
-    with col1:
-        st.subheader("📄 Input Financial Payload")
-        if raw_doc:
-            st.json(raw_doc)
-            run_btn = st.button("🚀 Run Auditable Pipeline", type="primary", use_container_width=True)
+if tasks:
+    st.info(f"📦 **{len(tasks)} document(s)** ready across any format.")
+    if st.button(f"🚀 Process All {len(tasks)} Documents & Generate CSV", type="primary"):
+        if not os.getenv("GEMINI_API_KEY"):
+            st.error("GEMINI_API_KEY is missing in Streamlit Secrets.")
         else:
-            run_btn = False
+            prog = st.progress(0)
+            status = st.empty()
+            rows_out = []
 
-    with col2:
-        st.subheader("🔍 Agent Execution & Error Recovery Trace")
-        if run_btn and raw_doc:
-            all_traces = []
-            validated_doc, parser_traces = run_parser_with_guardrails(raw_doc)
-            all_traces.extend(parser_traces)
+            prompt = (
+                "Extract financial summary fields from this document into JSON with exact keys: "
+                "vendor_or_entity (string), document_id (string), document_date (string), "
+                "document_type (string), currency (string), "
+                "line_items_sum (float: sum of all line items before tax/discount, or 0 if not listed), "
+                "tax_amount (float: total tax/GST if printed, else 0), "
+                "discount_amount (float: total discount if printed, else 0), "
+                "reported_total (float: final payable/total amount), "
+                "extraction_confidence (float 0.0 to 1.0). "
+                "If a document contains multiple rows/entries, sum them into reported_total."
+            )
 
-            decision, policy_traces = run_policy_evaluation(validated_doc)
-            all_traces.extend(policy_traces)
+            def _process_one(task):
+                fname, mode, payload, mime = task
+                try:
+                    client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+                    contents = [types.Part.from_bytes(data=payload, mime_type=mime), prompt] if mode == "binary" else [f"{prompt}\n\nDocument Content:\n{payload}"]
+                    resp = client.models.generate_content(
+                        model="gemini-2.5-flash",
+                        contents=contents,
+                        config={"response_mime_type": "application/json"}
+                    )
+                    doc = UniversalDocumentSchema(**json.loads(resp.text))
+                    audit = verify_universal_math(doc, policy_limit)
+                    return {
+                        "file_name": fname,
+                        "document_type": doc.document_type,
+                        "vendor_or_entity": doc.vendor_or_entity,
+                        "document_id": doc.document_id,
+                        "document_date": doc.document_date,
+                        "currency": doc.currency,
+                        "items_sum": doc.line_items_sum,
+                        "tax": doc.tax_amount,
+                        "discount": doc.discount_amount,
+                        "reported_total": doc.reported_total,
+                        "expected_total": audit["expected_total"],
+                        "variance": audit["variance"],
+                        "tax_structure": audit["tax_structure"],
+                        "verdict": audit["verdict"],
+                        "notes": audit["reason"]
+                    }
+                except Exception as exc:
+                    return {
+                        "file_name": fname,
+                        "document_type": "UNREADABLE",
+                        "vendor_or_entity": "ERROR",
+                        "document_id": "-",
+                        "document_date": "-",
+                        "currency": "-",
+                        "items_sum": 0.0,
+                        "tax": 0.0,
+                        "discount": 0.0,
+                        "reported_total": 0.0,
+                        "expected_total": 0.0,
+                        "variance": 0.0,
+                        "tax_structure": "-",
+                        "verdict": "EXTRACTION_ERROR",
+                        "notes": str(exc)
+                    }
 
-            audit_record = write_audit_record(validated_doc, decision, all_traces)
+            done = 0
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                futs = [ex.submit(_process_one, t) for t in tasks]
+                for f in as_completed(futs):
+                    rows_out.append(f.result())
+                    done += 1
+                    prog.progress(done / len(tasks))
+                    status.markdown(f"⚡ Processed **{done} / {len(tasks)}** files...")
 
-            for step in all_traces:
-                if "CAUGHT ERROR" in step or "TRIPPED" in step:
-                    st.warning(step)
-                elif "self-correction" in step:
-                    st.info(step)
-                else:
-                    st.success(step)
+            rows_out.sort(key=lambda r: r["file_name"])
+            status.success(f"✅ Done! Processed **{len(rows_out)}** files into a single standardized CSV.")
 
-            st.divider()
-            if decision.verdict == "APPROVED":
-                st.success(f"### ✅ FINAL VERDICT: {decision.verdict}")
-            else:
-                st.error(f"### 🛑 FINAL VERDICT: {decision.verdict}")
-                st.write(f"**Escalation Reason:** {decision.escalation_reason}")
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Total Processed", len(rows_out))
+            c2.metric("Approved ✅", sum(1 for r in rows_out if r["verdict"] == "APPROVED"))
+            c3.metric("Flagged for Review 🛑", sum(1 for r in rows_out if r["verdict"] != "APPROVED"))
 
-            with st.expander("📜 View Immutable Audit Log Record (JSON)"):
-                st.json(audit_record)
+            st.dataframe(rows_out, use_container_width=True)
+
+            csv_buf = io.StringIO()
+            writer = csv.DictWriter(csv_buf, fieldnames=list(rows_out[0].keys()))
+            writer.writeheader()
+            writer.writerows(rows_out)
+
+            st.download_button(
+                label="⬇️ Download Unified Output as CSV (Excel-Ready)",
+                data=csv_buf.getvalue(),
+                file_name="universal_audit_output.csv",
+                mime="text/csv",
+                type="primary",
+                use_container_width=True
+            )
