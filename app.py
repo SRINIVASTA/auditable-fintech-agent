@@ -154,37 +154,182 @@ if input_mode == "4. Live Camera Scan (Take Bill Photo)":
         process_and_audit_bill(camera_photo.getvalue(), camera_photo.type)
 
 # =====================================================================
-# OPTION 5: UPLOAD SCANNED FILE (PNG, JPG, TIF, PDF)
+# OPTION 5: BATCH & SINGLE SCANNED FILE AUDIT (PNG, JPG, TIF, PDF, ZIP)
 # =====================================================================
 elif input_mode == "5. Upload Scanned File (PNG, JPG, TIF, PDF)":
-    st.subheader("📁 Option 5: Upload Scanned Bill / Invoice File")
-    uploaded = st.file_uploader(
-        "Choose a scanned file (PNG, JPG, JPEG, TIF, TIFF, WebP, or PDF)",
-        type=["png", "jpg", "jpeg", "tif", "tiff", "webp", "pdf"]
-    )
-    if uploaded:
-        raw_bytes = uploaded.getvalue()
-        file_name = uploaded.name.lower()
+    import zipfile
+    from pathlib import Path
+    from concurrent.futures import ThreadPoolExecutor, as_completed
 
-        # Convert .tif/.tiff to PNG so both browser preview and Gemini Vision handle it seamlessly
-        if file_name.endswith((".tif", ".tiff")):
-            pil_img = Image.open(io.BytesIO(raw_bytes))
+    st.subheader("📚 Option 5: Batch & Single Bill Auditing (PNG, JPG, TIF, PDF, ZIP)")
+
+    batch_source = st.radio(
+        "Batch Source",
+        ["⚡ Built-in Repo Batch (devfest_10_sample_bills.zip)", "📤 Upload Custom Files / .ZIP Archive"],
+        horizontal=True
+    )
+
+    max_workers = st.slider("Parallel Workers", min_value=1, max_value=10, value=5, help="Higher = faster batch speed")
+    queued_items = []  # List of (filename, raw_bytes, mime_type)
+    valid_exts = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp", ".pdf")
+
+    def _normalize_bytes(raw_b: bytes, fname: str):
+        low = fname.lower()
+        if low.endswith((".tif", ".tiff")):
+            pil_img = Image.open(io.BytesIO(raw_b))
             buf = io.BytesIO()
             pil_img.convert("RGB").save(buf, format="PNG")
-            display_bytes = buf.getvalue()
-            send_mime = "image/png"
-            st.image(display_bytes, caption=f"Converted TIFF Preview: {uploaded.name}", width=380)
-        elif uploaded.type.startswith("image/"):
-            display_bytes = raw_bytes
-            send_mime = uploaded.type
-            st.image(display_bytes, caption=f"Uploaded Scan: {uploaded.name}", width=380)
+            return buf.getvalue(), "image/png"
+        elif low.endswith(".pdf"):
+            return raw_b, "application/pdf"
         else:
-            display_bytes = raw_bytes
-            send_mime = "application/pdf"
-            st.info(f"PDF Document Ready: **{uploaded.name}**")
+            ext = low.split(".")[-1]
+            mime = "image/jpeg" if ext in ("jpg", "jpeg") else f"image/{ext}"
+            return raw_b, mime
 
-        if st.button("🚀 Audit Scanned File", type="primary"):
-            process_and_audit_bill(display_bytes, send_mime)
+    def _extract_zip_bytes(zip_bytes: bytes):
+        items = []
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+            for inner_name in sorted(zf.namelist()):
+                if inner_name.startswith("__MACOSX") or inner_name.endswith("/"):
+                    continue
+                if inner_name.lower().endswith(valid_exts):
+                    short_name = Path(inner_name).name
+                    clean_b, mime_t = _normalize_bytes(zf.read(inner_name), short_name)
+                    items.append((short_name, clean_b, mime_t))
+        return items
+
+    if batch_source == "⚡ Built-in Repo Batch (devfest_10_sample_bills.zip)":
+        repo_zip_candidates = [Path("data/devfest_10_sample_bills.zip"), Path("devfest_10_sample_bills.zip")]
+        found_zip = next((p for p in repo_zip_candidates if p.exists()), None)
+        if found_zip:
+            queued_items = _extract_zip_bytes(found_zip.read_bytes())
+            st.success(f"📂 Loaded `{found_zip}` directly from GitHub repo (**{len(queued_items)} bills** ready).")
+        else:
+            st.warning("Upload `devfest_10_sample_bills.zip` into your GitHub `data/` folder first, or switch to Custom Upload.")
+    else:
+        uploaded_files = st.file_uploader(
+            "Select 1 or more scanned bills (PNG, JPG, JPEG, TIF, TIFF, WebP, PDF) or a .ZIP archive",
+            type=["png", "jpg", "jpeg", "tif", "tiff", "webp", "pdf", "zip"],
+            accept_multiple_files=True
+        )
+        if uploaded_files:
+            for up_file in uploaded_files:
+                fname_lower = up_file.name.lower()
+                if fname_lower.endswith(".zip"):
+                    queued_items.extend(_extract_zip_bytes(up_file.getvalue()))
+                elif fname_lower.endswith(valid_exts):
+                    clean_b, mime_t = _normalize_bytes(up_file.getvalue(), up_file.name)
+                    queued_items.append((up_file.name, clean_b, mime_t))
+
+    if queued_items:
+        if st.button(f"🚀 Process Batch of {len(queued_items)} Bill(s) Now", type="primary"):
+            if not os.getenv("GEMINI_API_KEY"):
+                st.error("GEMINI_API_KEY is missing in Streamlit Secrets.")
+            else:
+                progress_bar = st.progress(0)
+                status_box = st.empty()
+                batch_results = []
+
+                def _worker(item):
+                    fname, b_data, m_type = item
+                    try:
+                        client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+                        prompt = (
+                            "You are a financial OCR parser. Extract all fields from this bill/receipt into JSON with keys: "
+                            "vendor_name (string), bill_number (string), bill_date (string), currency (string), "
+                            "line_items (list of objects with 'description' and 'amount' as float), "
+                            "subtotal (float), tax_amount (float), discount_amount (float), "
+                            "grand_total (float), extraction_confidence (float 0.0 to 1.0 based on scan clarity). "
+                            "Extract tax_amount and discount_amount exactly as printed if shown."
+                        )
+                        resp = client.models.generate_content(
+                            model="gemini-2.5-flash",
+                            contents=[types.Part.from_bytes(data=b_data, mime_type=m_type), prompt],
+                            config={"response_mime_type": "application/json"}
+                        )
+                        raw_ext = json.loads(resp.text)
+                        bill = ScannedBillSchema(**raw_ext)
+                        items_sum = round(sum(i.amount for i in bill.line_items), 2) if bill.line_items else bill.subtotal
+                        math_chk = verify_bill_math(
+                            line_items_sum=items_sum,
+                            tax_amount=bill.tax_amount,
+                            discount_amount=bill.discount_amount,
+                            reported_grand_total=bill.grand_total
+                        )
+                        reasons = []
+                        if not math_chk["is_balanced"]:
+                            reasons.append(
+                                f"BILL-RULE-01 Math Mismatch: Expected {math_chk['expected_grand_total']} "
+                                f"({math_chk['detected_tax_structure']}), got {bill.grand_total} (Variance: {math_chk['variance']})."
+                            )
+                        if bill.grand_total > max_auto_approve_limit:
+                            reasons.append(f"BILL-RULE-02 Policy Limit Exceeded: {bill.grand_total} > {max_auto_approve_limit}.")
+                        if bill.extraction_confidence < 0.85:
+                            reasons.append(f"BILL-RULE-03 Low Scan Clarity: OCR confidence {bill.extraction_confidence:.2f} < 0.85.")
+
+                        verdict = "HITL_ESCALATION" if reasons else "APPROVED"
+                        reason_str = " | ".join(reasons) if reasons else None
+                        return (fname, {
+                            "vendor": bill.vendor_name,
+                            "bill_number": bill.bill_number,
+                            "currency": bill.currency,
+                            "reported_total": bill.grand_total,
+                            "expected_total": math_chk["expected_grand_total"],
+                            "variance": math_chk["variance"],
+                            "structure": math_chk["detected_tax_structure"],
+                            "verdict": verdict,
+                            "escalation_reason": reason_str,
+                            "raw_extracted": raw_ext
+                        }, None)
+                    except Exception as exc:
+                        return (fname, None, str(exc))
+
+                completed = 0
+                with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                    futures = [executor.submit(_worker, item) for item in queued_items]
+                    for future in as_completed(futures):
+                        batch_results.append(future.result())
+                        completed += 1
+                        progress_bar.progress(completed / len(queued_items))
+                        status_box.markdown(f"⚡ Audited **{completed} / {len(queued_items)}** bills...")
+
+                status_box.success(f"✅ Batch complete! Processed **{len(queued_items)}** bills in parallel.")
+
+                approved_cnt = sum(1 for _, r, e in batch_results if r and r["verdict"] == "APPROVED")
+                hitl_cnt = sum(1 for _, r, e in batch_results if r and r["verdict"] == "HITL_ESCALATION")
+                err_cnt = sum(1 for _, r, e in batch_results if e is not None)
+                total_spend = sum(r["reported_total"] for _, r, e in batch_results if r)
+
+                m1, m2, m3, m4, m5 = st.columns(5)
+                m1.metric("Batch Size", len(queued_items))
+                m2.metric("Total Billed", f"{total_spend:,.2f}")
+                m3.metric("Auto-Approved ✅", approved_cnt)
+                m4.metric("HITL Escalated 🛑", hitl_cnt)
+                m5.metric("Schema Errors ⚠️", err_cnt)
+
+                summary_rows = [
+                    {
+                        "file": f,
+                        "vendor": r["vendor"] if r else "ERROR",
+                        "bill_no": r["bill_number"] if r else "-",
+                        "total": r["reported_total"] if r else 0.0,
+                        "expected": r["expected_total"] if r else 0.0,
+                        "variance": r["variance"] if r else 0.0,
+                        "tax_structure": r["structure"] if r else "-",
+                        "verdict": r["verdict"] if r else "SCHEMA_ERROR",
+                        "reason": r["escalation_reason"] if r else e
+                    }
+                    for f, r, e in sorted(batch_results, key=lambda x: x[0])
+                ]
+                st.dataframe(summary_rows, use_container_width=True)
+
+                st.download_button(
+                    label="⬇️ Download Full Batch Audit Report (JSON)",
+                    data=json.dumps(summary_rows, indent=2),
+                    file_name="devfest_batch_audit_report.json",
+                    mime="application/json"
+                )
 
 # =====================================================================
 # OPTIONS 1, 2, 3: FINANCIAL STATEMENT MODES
