@@ -11,6 +11,8 @@ The architecture is explicitly optimized to ingest any mix of unstructured finan
 
 **Auditable FinTech AI Console** built with **Streamlit**, **Google Gemini 2.5 Flash Multimodal Vision**, **Pydantic Guardrails**, and **MCP Deterministic Finance Tools**. Features **parallel `.zip` batch auditing**, **universal tax-structure hypothesis testing**, and **one-click CSV compliance ledger exports**.
 
+<img src="assets/desktop.png" width="100%" alt="Auditable FinTech Agent Desktop Execution Console">
+
 ### ⭐ Show Your Support
 
 If you like the UI design, system architecture, or deterministic guardrail engineering behind **Auditable FinTech Agent** (built for **DevFest Vizag 2026**), please consider giving this repository a **Star ⭐** on GitHub! It helps showcase this work and motivates future builds.
