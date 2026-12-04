@@ -63,25 +63,53 @@ def verify_bill_math(
     tax_amount: float,
     discount_amount: float,
     reported_grand_total: float,
-    tolerance: float = 0.50
+    tolerance: float = 1.00
 ) -> dict:
-    """Deterministically verifies Subtotal + Tax - Discount == Grand Total on a scanned bill."""
-    expected_total = round(line_items_sum + tax_amount - discount_amount, 2)
-    variance = round(reported_grand_total - expected_total, 2)
-    is_valid = abs(variance) <= tolerance
+    """
+    Deterministically verifies bill math across universal retail & B2B tax structures:
+    1. Tax-Exclusive (Items + Tax - Discount == Total)
+    2. Tax-Inclusive (Items == Total; bottom tax/savings are informational)
+    3. Tax-Inclusive with Net Discount (Items - Discount == Total)
+    """
+    hypotheses = {
+        "TAX_EXCLUSIVE (Items + Tax - Discount)": round(line_items_sum + tax_amount - discount_amount, 2),
+        "TAX_INCLUSIVE_RETAIL (Items == Total)": round(line_items_sum, 2),
+        "TAX_INCLUSIVE_WITH_DISCOUNT (Items - Discount)": round(line_items_sum - discount_amount, 2),
+    }
+
+    for structure_name, expected_val in hypotheses.items():
+        variance = round(reported_grand_total - expected_val, 2)
+        if abs(variance) <= tolerance:
+            return {
+                "rule_id": "BILL-RULE-01",
+                "is_balanced": True,
+                "detected_tax_structure": structure_name,
+                "line_items_sum": line_items_sum,
+                "tax_amount": tax_amount,
+                "discount_amount": discount_amount,
+                "expected_grand_total": expected_val,
+                "reported_grand_total": reported_grand_total,
+                "variance": variance,
+                "status": f"PASS [{structure_name}]"
+            }
+
+    # If none of the valid accounting structures reconcile, calculate closest variance & escalate
+    closest_structure = min(hypotheses, key=lambda k: abs(reported_grand_total - hypotheses[k]))
+    closest_expected = hypotheses[closest_structure]
+    variance = round(reported_grand_total - closest_expected, 2)
 
     return {
         "rule_id": "BILL-RULE-01",
-        "is_balanced": is_valid,
+        "is_balanced": False,
+        "detected_tax_structure": "UNRECONCILED_FORMAT",
         "line_items_sum": line_items_sum,
         "tax_amount": tax_amount,
         "discount_amount": discount_amount,
-        "expected_grand_total": expected_total,
+        "expected_grand_total": closest_expected,
         "reported_grand_total": reported_grand_total,
         "variance": variance,
-        "status": "PASS" if is_valid else "FAIL_BILL_TOTAL_MISMATCH"
+        "status": "FAIL_BILL_TOTAL_MISMATCH"
     }
-
 
 if __name__ == "__main__":
     mcp.run()
