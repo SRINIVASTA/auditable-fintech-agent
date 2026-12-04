@@ -55,7 +55,9 @@ def process_and_audit_bill(bill_bytes: bytes, mime_type: str):
             "line_items (list of objects with 'description' and 'amount' as float), "
             "subtotal (float), tax_amount (float), discount_amount (float), "
             "grand_total (float), extraction_confidence (float 0.0 to 1.0 based on scan clarity). "
-            "If subtotal is not explicitly printed, sum the visible line items."
+            "IMPORTANT: On Indian GST retail receipts (like D-Mart), item amounts are already tax-inclusive "
+            "and 'You Saved' is informational only—if line items already sum to grand_total, set tax_amount=0.0 "
+            "and discount_amount=0.0 so they are not double-counted."
         )
         response = client.models.generate_content(
             model="gemini-2.5-flash",
