@@ -57,5 +57,31 @@ def calculate_liquidity_ratio(
     }
 
 
+@mcp.tool()
+def verify_bill_math(
+    line_items_sum: float,
+    tax_amount: float,
+    discount_amount: float,
+    reported_grand_total: float,
+    tolerance: float = 0.50
+) -> dict:
+    """Deterministically verifies Subtotal + Tax - Discount == Grand Total on a scanned bill."""
+    expected_total = round(line_items_sum + tax_amount - discount_amount, 2)
+    variance = round(reported_grand_total - expected_total, 2)
+    is_valid = abs(variance) <= tolerance
+
+    return {
+        "rule_id": "BILL-RULE-01",
+        "is_balanced": is_valid,
+        "line_items_sum": line_items_sum,
+        "tax_amount": tax_amount,
+        "discount_amount": discount_amount,
+        "expected_grand_total": expected_total,
+        "reported_grand_total": reported_grand_total,
+        "variance": variance,
+        "status": "PASS" if is_valid else "FAIL_BILL_TOTAL_MISMATCH"
+    }
+
+
 if __name__ == "__main__":
     mcp.run()
