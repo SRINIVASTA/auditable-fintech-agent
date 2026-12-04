@@ -200,17 +200,16 @@ if tasks:
             rows_out = []
 
             prompt = (
-                "Extract financial summary fields from this document into JSON with exact keys: "
+                "Extract financial fields from this document into JSON with exact keys: "
                 "vendor_or_entity (string), document_id (string), document_date (string), "
                 "document_type (string), currency (string), "
-                "line_items_sum (float: sum of all line items before tax/discount, or 0 if not listed), "
+                "line_items (list of objects with 'description' and 'amount' as float for each individual item), "
+                "printed_subtotal (float: printed subtotal/taxable amount if shown, else 0), "
                 "tax_amount (float: total tax/GST if printed, else 0), "
-                "discount_amount (float: total discount if printed, else 0), "
+                "discount_amount (float: total discount/savings if printed, else 0), "
                 "reported_total (float: final payable/total amount), "
-                "extraction_confidence (float 0.0 to 1.0). "
-                "If a document contains multiple rows/entries, sum them into reported_total."
+                "extraction_confidence (float 0.0 to 1.0)."
             )
-
             def _process_one(task):
                 fname, mode, payload, mime = task
                 try:
