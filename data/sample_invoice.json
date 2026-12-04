@@ -1,0 +1,41 @@
+{
+  "clean_pass": {
+    "document_id": "FIN-2026-8841",
+    "entity_name": "Vizag Marine Logistics Ltd.",
+    "reporting_period": "Q3 2026",
+    "currency": "USD",
+    "total_assets": 250000.00,
+    "total_liabilities": 150000.00,
+    "shareholders_equity": 100000.00,
+    "current_assets": 90000.00,
+    "current_liabilities": 60000.00,
+    "extraction_confidence": 0.96,
+    "raw_notes": "Audited balance sheet extract. All schedules reconciled."
+  },
+  "self_correcting_schema": {
+    "document_id": "FIN-2026-8842",
+    "entity_name": "BayTech Cloud Systems",
+    "reporting_period": "Q3 2026",
+    "currency": "USD",
+    "total_assets": "180,000.00 USD",
+    "total_liabilities": 110000.00,
+    "shareholders_equity": 70000.00,
+    "current_assets": 65000.00,
+    "current_liabilities": 50000.00,
+    "extraction_confidence": 0.91,
+    "raw_notes": "OCR export contains string formatting on total_assets requiring schema coercion."
+  },
+  "circuit_breaker_mismatch": {
+    "document_id": "FIN-2026-8843",
+    "entity_name": "Deccan Infra Holdings",
+    "reporting_period": "Q3 2026",
+    "currency": "USD",
+    "total_assets": 500000.00,
+    "total_liabilities": 310000.00,
+    "shareholders_equity": 165000.00,
+    "current_assets": 120000.00,
+    "current_liabilities": 110000.00,
+    "extraction_confidence": 0.88,
+    "raw_notes": "Unreconciled intercompany loan of $25,000 missing from liabilities."
+  }
+}
