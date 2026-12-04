@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 load_dotenv()
 
 st.set_page_config(page_title="Auditable FinTech Agent", page_icon="🛡️", layout="wide")
-st.title("🛡️ Auditable FinTech Agent — DevFest Vizag 2026")
+st.title("🛡️ Auditable FinTech Agent")
 st.caption("All 5 Modes: Preset JSON · Live Form · Live Text · Camera Scan · Universal Batch (Images/PDF/TIF/Excel/ZIP) → Unified CSV")
 
 SAMPLE_SCENARIOS = {
